@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Editor",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Editor: Open Editor Pane",
+      "command": "tab.new",
+      "args": { "mod": "editor-nv1", "props": { "slot": "main" } },
+      "group": "Editor",
+      "words": "edit file editor archivo editar abrir"
+    },
+    {
+      "title": "Editor: Toggle Preview",
+      "command": "editor-nv1.preview",
+      "group": "Editor",
+      "words": "markdown render preview vista previa"
+    }
+  ]
+}

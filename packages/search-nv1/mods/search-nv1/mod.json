@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Search",
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 1000, "height": 0.85 },
+  "palette": [
+    {
+      "title": "Search files and content",
+      "command": "mod.open",
+      "args": { "name": "search-nv1" },
+      "words": "buscar archivos contenido grep fzf"
+    }
+  ]
+}

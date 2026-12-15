@@ -1,0 +1,28 @@
+{
+  "global": {
+    "alt-shift-e": {
+      "command": "tab.new",
+      "args": { "mod": "editor-nv1", "props": { "slot": "main" } }
+    }
+  },
+  "mod:editor-nv1": {
+    "ctrl-s": "editor-nv1.save",
+    "ctrl-o": "editor-nv1.open",
+    "ctrl-f": "editor-nv1.find",
+    "ctrl-w": "editor-nv1.close",
+    "escape": "editor-nv1.escape",
+    "alt-up": "editor-nv1.line-up",
+    "alt-down": "editor-nv1.line-down",
+    "ctrl-shift-d": "editor-nv1.duplicate",
+    "ctrl-/": "editor-nv1.comment",
+    "ctrl-shift-v": "editor-nv1.preview",
+    "alt-f3": "editor-nv1.next-change",
+    "alt-shift-f3": "editor-nv1.prev-change"
+  },
+  "mod:editor-nv1 > Input": {
+    "ctrl-s": "editor-nv1.save",
+    "ctrl-w": "editor-nv1.close",
+    "ctrl-shift-v": "editor-nv1.preview",
+    "escape": "editor-nv1.escape"
+  }
+}
