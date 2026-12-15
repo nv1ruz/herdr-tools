@@ -28,7 +28,7 @@ Mod packages have no `layouts/` folder: they are pieces added to an existing lay
 | [`packages/editor-links-nv1/`](packages/editor-links-nv1/) | Ctrl/Cmd-click a file path in a terminal to open it in `editor-nv1` at that line. |
 
 - `editor-links-nv1` requires `editor-nv1` (install both).
-- `search-nv1` works alone; with `editor-nv1` installed, `Ctrl+Enter` opens a result in a new editor tab instead of nvim.
+- `search-nv1` works alone and falls back to nvim; with `editor-nv1` installed, `Enter` opens a result in a right split and `Ctrl+Enter` in a new tab with the editor. An `Open` selector (`Pane`/`Tab`/`Nvim`) in the overlay header cycles the `Enter` action (shared `search.open`).
 
 ## Install
 

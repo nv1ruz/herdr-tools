@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, run, theme, settings, props, closeOverlay, checking, shared, setShared, notify } from "herdr";
+import { spaces, panes, focused, exec, run, theme, settings, props, closeOverlay, checking, shared, setShared, notify, readTextFile, appHome } from "herdr";
 
 const BODY = 400;          // list and preview height
 const ROW = 40;            // result row height (two lines)
@@ -18,6 +18,8 @@ const PREVIEW_MAX = 52;    // preview line chars shown before clipping
 const PREVIEW_BEFORE = 10; // grep preview lines before the matched line
 const PREVIEW_AFTER = 34;  // grep preview lines after the matched line
 const PREVIEW_FILE = 140;  // preview lines read for a file
+const OPEN_ACTIONS = ["pane", "tab", "nvim"];
+const OPEN_LABELS = { pane: "Pane", tab: "Tab", nvim: "Nvim" };
 
 const firstLine = (text) => String(text ?? "").trim().split("\n")[0].slice(0, 180);
 
@@ -27,9 +29,19 @@ function location() {
   const space = spaces().find((s) => s.active);
   const f = focused();
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  const target = f?.pane ?? (f?.tab ? panes().find((p) => p.tab === f.tab)?.pane : null) ?? null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : (space?.machine ?? null);
-  if (pane?.mod) return { cwd: space?.folder ?? null, on, space: space?.id ?? null };
-  return { cwd: pane?.cwd || f?.cwd || space?.folder || null, on, space: space?.id ?? null };
+  if (pane?.mod) return { cwd: space?.folder ?? null, on, space: space?.id ?? null, pane: target };
+  return { cwd: pane?.cwd || f?.cwd || space?.folder || null, on, space: space?.id ?? null, pane: target };
+}
+
+async function editorInstalled() {
+  try {
+    const text = await readTextFile(`${appHome()}/mods/editor-nv1/mod.json`);
+    return text !== null;
+  } catch {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +430,11 @@ export default class Search extends View {
     this.cwd = this.baseCwd;
     this.repoRoot = undefined;
     this.on = this.loc.on;
+    this.paneId = this.loc.pane ?? null;
+    const openPref = shared("search.open");
+    this.openAction = OPEN_ACTIONS.includes(openPref) ? openPref : "pane";
+    this.hasEditor = false;
+    this.opening = false;
     this.files = null;
     this.fileCount = 0;
     this.filesGen = 0;
@@ -450,11 +467,18 @@ export default class Search extends View {
       this.onQuery(cx);
     });
     this.input.on("submit", (e, cx) => {
-      if (e?.secondary) this.openInTab(this.results[this.at]);
-      else this.open(this.results[this.at]);
+      if (e?.secondary) this.openInTab(this.results[this.at], cx);
+      else this.open(this.results[this.at], cx);
     });
     this.handle = cx.focus_handle();
+    try {
+      cx.bind_keys([{ keystroke: "tab", action: "search_nv1_toggle_mode", context: "SearchNv1" }]);
+    } catch {}
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      this.hasEditor = await editorInstalled();
+      cx.notify();
+    });
     this.handle.focus();
     this.focusInput();
     cx.timer.after(600, () => this.focusInput());
@@ -796,6 +820,14 @@ export default class Search extends View {
     this.previewErr = "";
   }
 
+  cycleOpen(cx) {
+    const i = OPEN_ACTIONS.indexOf(this.openAction);
+    this.openAction = OPEN_ACTIONS[(i + 1) % OPEN_ACTIONS.length];
+    setShared("search.open", this.openAction);
+    this.focusInput();
+    cx.notify();
+  }
+
   toggleHidden(cx) {
     this.query = this.input.value();
     this.hidden = !this.hidden;
@@ -875,35 +907,52 @@ export default class Search extends View {
             : tokens.map((token) => ({ ...token, hit: false }));
           return { no: lineNo, hot, chunks };
         });
-        this.preview = { rel: item.rel, line: item.kind === "grep" ? item.line : null, from, rows };
+        const above = item.kind === "grep" && from > 1 ? from - 1 : 0;
+        const below = rawLines.length >= Math.max(0, to - from + 1);
+        this.preview = { rel: item.rel, line: item.kind === "grep" ? item.line : null, from, rows, above, below };
       }
       cx.notify();
     });
   }
 
-  open(item) {
-    if (!item || !this.cwd) return;
+  open(item, cx, action = this.openAction) {
+    if (!item || !this.cwd || this.opening) return;
     if (this.mode === "grep" && this.grepBusy) return;
     const line = item.kind === "grep" ? item.line : 1;
-    this.close();
-    run("terminal.open", {
-      argv: ["nvim", `+${line}`, "--", item.rel],
-      folder: this.cwd,
-      place: "right",
+    const rel = item.rel;
+    const root = this.cwd.replace(/\/+$/, "");
+    const file = rel.startsWith("/") ? rel : `${root}/${rel}`;
+    const folder = this.cwd;
+    const on = this.on ?? null;
+    const pane = this.paneId;
+    const target = OPEN_ACTIONS.includes(action) ? action : "pane";
+    this.opening = true;
+    cx.spawn(async () => {
+      const editor = target === "nvim" ? false : await editorInstalled();
+      this.close();
+      if (editor) {
+        if (target === "pane" && pane) {
+          run("pane.split", {
+            direction: "right",
+            pane,
+            mod: "editor-nv1",
+            props: { file, on, line },
+          });
+        } else {
+          run("tab.new", { mod: "editor-nv1", props: { file, on, line } });
+        }
+        return;
+      }
+      run("terminal.open", {
+        argv: ["nvim", `+${line}`, "--", rel],
+        folder,
+        place: target === "tab" ? "tab" : "right",
+      });
     });
   }
 
-  openInTab(item) {
-    if (!item || !this.cwd) return;
-    if (this.mode === "grep" && this.grepBusy) return;
-    const line = item.kind === "grep" ? item.line : 1;
-    const root = this.cwd.replace(/\/+$/, "");
-    const file = item.rel.startsWith("/") ? item.rel : `${root}/${item.rel}`;
-    this.close();
-    run("tab.new", {
-      mod: "editor-nv1",
-      props: { file, on: this.on ?? null, line },
-    });
+  openInTab(item, cx) {
+    this.open(item, cx, "tab");
   }
 
   reveal() {
@@ -922,16 +971,16 @@ export default class Search extends View {
     this.previewSoon(cx);
   }
 
+  toggleMode(cx) {
+    this.query = this.input.value();
+    return this.setMode(this.mode === "files" ? "grep" : "files", cx);
+  }
+
   key(e, cx) {
     const k = e.key;
     if (k === "escape") {
       cx.stop_propagation();
       return this.close();
-    }
-    if (k === "tab") {
-      cx.stop_propagation();
-      this.query = this.input.value();
-      return this.setMode(this.mode === "files" ? "grep" : "files", cx);
     }
     const control = e.modifiers?.control;
     if (k === "down" || (control && k === "n")) {
@@ -972,7 +1021,7 @@ export default class Search extends View {
       .rounded(5)
       .text_size(11.5)
       .cursor_pointer()
-      .when(active, (el) => el.bg(t.hover).text_color(t.foreground))
+      .when(active, (el) => el.bg(t.hover).text_color(t.foreground).font_semibold())
       .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
       .on_click((_e, cx) => this.setMode(mode, cx))
       .child(label);
@@ -990,7 +1039,7 @@ export default class Search extends View {
       .when(active, (el) => el.bg(t.hover).text_color(t.accent).font_semibold())
       .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
       .on_click((_e, cx) => this.toggleHidden(cx))
-      .child("Hidden");
+      .child(active ? "● Hidden" : "Hidden");
   }
 
   scopeTab(t) {
@@ -1005,19 +1054,50 @@ export default class Search extends View {
       .when(active, (el) => el.bg(t.hover).text_color(t.accent).font_semibold())
       .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
       .on_click((_e, cx) => this.toggleScope(cx))
-      .child("Repo");
+      .child(active ? "● Repo" : "Repo");
+  }
+
+  openChip(t) {
+    return h_flex()
+      .id("sr-open")
+      .flex_none()
+      .items_center()
+      .gap(4)
+      .px(8)
+      .py(3)
+      .rounded(5)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.cycleOpen(cx))
+      .child(div().text_size(11.5).text_color(t.dim).child("Open"))
+      .child(div().text_size(11.5).text_color(t.foreground).child(OPEN_LABELS[this.openAction]))
+      .child(div().text_size(10.5).text_color(t.dim).child("⌄"));
+  }
+
+  stateBlock(t, title, hint, bad) {
+    return v_flex()
+      .flex_1()
+      .w_full()
+      .min_h(0)
+      .items_center()
+      .justify_center()
+      .p(16)
+      .gap(3)
+      .child(div().text_size(12.5).text_center().text_color(bad ? t.blocked : t.dim).child(title))
+      .when(Boolean(hint), (el) => el.child(div().text_size(11).text_center().text_color(t.dim).child(hint)));
   }
 
   emptyMessage() {
     if (this.mode === "files") {
-      if (this.filesLoading) return { text: "Loading files…", bad: false };
-      if (this.filesError) return { text: this.filesError, bad: true };
-      return { text: this.query.trim() ? "No matches" : "No files", bad: false };
+      if (this.filesLoading) return { title: "Loading files…", hint: "", bad: false };
+      if (this.filesError) return { title: this.filesError, hint: "", bad: true };
+      if (this.query.trim()) return { title: "No matches", hint: "try fewer words or switch to Content  (Tab)", bad: false };
+      return { title: "No files", hint: this.hidden ? "" : "Hidden is off · toggle it to include dotfiles", bad: false };
     }
-    if (!this.query.trim()) return { text: "Type to search file contents", bad: false };
-    if (this.grepError) return { text: this.grepError, bad: true };
-    if (this.grepBusy) return { text: "Searching…", bad: false };
-    return { text: "No matches", bad: false };
+    if (!this.query.trim()) return { title: "Type to search file contents", hint: "Tab switches between Files and Content", bad: false };
+    if (this.grepError) return { title: this.grepError, hint: "", bad: true };
+    if (this.grepBusy) return { title: "Searching…", hint: "", bad: false };
+    return { title: "No matches", hint: "try fewer words or switch to Files  (Tab)", bad: false };
   }
 
   row(t, item, i) {
@@ -1033,25 +1113,29 @@ export default class Search extends View {
       .gap(8)
       .items_center()
       .cursor_pointer()
-      .when(selected, (el) => el.bg(t.hover))
-      .hover((s) => s.bg(t.hover))
+      .when(selected, (el) => el.bg(t.raised))
+      .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click((_e, cx) => {
         this.at = i;
         cx.notify();
-        this.open(item);
+        this.open(item, cx);
       });
 
     if (item.kind === "grep") {
       const clip = clipAroundRanges(item.text, item.ranges ?? [], CONTENT_MAX);
       const chunks = textChunks(clip.text, clip.ranges);
       const rel = clipStartText(item.rel, DIR_MAX + 8);
+      const cut = rel.lastIndexOf("/");
+      const dir = cut >= 0 ? rel.slice(0, cut + 1) : "";
+      const file = cut >= 0 ? rel.slice(cut + 1) : rel;
       return base
-        .child(div().w(18).flex_none())
         .child(v_flex().flex_1().min_w(0).justify_center().gap(1)
-          .child(richLine(t, chunks, { size: 12.5, color: selected ? t.foreground : t.muted }))
+          .child(h_flex().gap(8).min_w(0).items_center()
+            .child(richLine(t, chunks, { size: 12.5, color: selected ? t.foreground : t.muted }))
+            .child(div().flex_none().px(5).py(1).rounded(4).bg(t.hover).text_size(10).font_semibold().text_color(t.accent).child(`:${item.line}`)))
           .child(h_flex().gap(0).min_w(0).overflow_hidden()
-            .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(rel))
-            .child(div().flex_none().text_size(10.5).text_color(t.accent).child(`:${item.line}`))));
+            .when(Boolean(dir), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(dir)))
+            .child(div().flex_none().text_size(10.5).text_color(t.muted).child(file))));
     }
 
     const query = this.query.trim().toLowerCase();
@@ -1083,25 +1167,24 @@ export default class Search extends View {
   previewHeaderEl(t) {
     const rel = this.previewRel;
     if (!rel) {
-      return h_flex().h(30).flex_none().items_center().px(10).border_b(1).border_color(t.border)
+      return h_flex().h(34).flex_none().items_center().px(10).border_b(1).border_color(t.border)
         .child(div().text_size(11).text_color(t.dim).child("Preview"));
     }
-    return h_flex().h(30).flex_none().items_center().px(10).gap(8).border_b(1).border_color(t.border)
+    return h_flex().h(34).flex_none().items_center().px(10).gap(8).border_b(1).border_color(t.border)
       .child(badge(rel, t))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground)
         .child(clipStartText(rel, 56)))
       .when(this.previewLine !== null, (el) =>
-        el.child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(`L${this.previewLine}`)));
+        el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.hover).text_size(10).font_semibold().text_color(t.accent).child(`L${this.previewLine}`)));
   }
 
   previewBody() {
     const t = theme(), s = settings();
-    if (this.previewErr) return div().p(10).text_size(11.5).text_color(t.blocked).child(this.previewErr);
+    if (this.previewErr) return this.stateBlock(t, this.previewErr, "", true);
     if (!this.preview) {
-      const text = this.results.length ? "Loading…" : "Select a result";
-      return div().p(10).text_size(11.5).text_color(t.dim).child(text);
+      return this.stateBlock(t, this.results.length ? "Loading…" : "Select a result", this.results.length ? "" : "↑↓ to move", false);
     }
-    if (!this.preview.rows.length) return div().p(10).text_size(11.5).text_color(t.dim).child("Empty file");
+    if (!this.preview.rows.length) return this.stateBlock(t, "Empty file", "", false);
     const kinds = {
       comment: t.dim,
       string: t.ansi2,
@@ -1112,28 +1195,41 @@ export default class Search extends View {
       constant: t.ansi6,
       heading: t.accent,
     };
+    const marker = (text) => h_flex()
+      .h(17)
+      .flex_none()
+      .items_center()
+      .px(8)
+      .text_size(10)
+      .text_color(t.dim)
+      .child(text);
+    const rows = this.preview.rows.map((row) => h_flex()
+      .h(17)
+      .flex_none()
+      .gap(8)
+      .items_center()
+      .px(8)
+      .border_l(2)
+      .border_color(row.hot ? t.accent : "#00000000")
+      .when(row.hot, (el) => el.bg(t.hover))
+      .child(div().w(36).flex_none().text_right().text_size(10.5)
+        .when(row.hot, (el) => el.text_color(t.accent).font_semibold())
+        .when(!row.hot, (el) => el.text_color(t.dim))
+        .child(String(row.no)))
+      .child(richLine(t, row.chunks, {
+        size: 11.3,
+        color: row.hot ? t.foreground : t.muted,
+        font: s.font_family,
+        kinds,
+      })));
+    const above = this.preview.above > 0 ? marker(`⋯ ${this.preview.above} lines above`) : null;
+    const below = this.preview.below ? marker("⋯ more lines below") : null;
     return v_flex()
       .flex_1()
       .min_h(0)
       .overflow_y_scrollbar()
       .py(3)
-      .children(this.preview.rows.map((row) => h_flex()
-        .h(17)
-        .flex_none()
-        .gap(8)
-        .items_center()
-        .px(8)
-        .when(row.hot, (el) => el.bg(t.hover))
-        .child(div().w(36).flex_none().text_right().text_size(10.5)
-          .when(row.hot, (el) => el.text_color(t.accent).font_semibold())
-          .when(!row.hot, (el) => el.text_color(t.dim))
-          .child(String(row.no)))
-        .child(richLine(t, row.chunks, {
-          size: 11.3,
-          color: row.hot ? t.foreground : t.muted,
-          font: s.font_family,
-          kinds,
-        }))));
+      .children([above, ...rows, below].filter(Boolean));
   }
 
   render(cx) {
@@ -1157,6 +1253,10 @@ export default class Search extends View {
       .min_w(0)
       .min_h(0)
       .overflow_hidden()
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
       .on_scroll_wheel((e, cx) => {
         const max = Math.max(0, this.results.length * ROW - BODY);
         if (!max) return;
@@ -1168,18 +1268,29 @@ export default class Search extends View {
         cx.notify();
       });
 
+    const total = rows.length * ROW;
+    const thumb = total > BODY ? (() => {
+      const track = BODY - 8;
+      const height = Math.max(24, Math.round(track * BODY / total));
+      const top = 4 + Math.round((maxScroll ? this.scroll / maxScroll : 0) * Math.max(0, track - height));
+      return div().id("sr-list-thumb").absolute().right(2).top(top).w(3).h(height).rounded(2).bg(t.border);
+    })() : null;
+
     const listWithRows = rows.length
-      ? list.children(rows.map((item, i) => (visible(i)
-          ? this.row(t, item, i)
-              .absolute()
-              .left(0)
-              .right(0)
-              .top(rowTop(i))
-              .bottom(BODY - rowTop(i) - ROW)
-          : null)).filter(Boolean))
+      ? list.children([
+          ...rows.map((item, i) => (visible(i)
+            ? this.row(t, item, i)
+                .absolute()
+                .left(0)
+                .right(0)
+                .top(rowTop(i))
+                .bottom(BODY - rowTop(i) - ROW)
+            : null)).filter(Boolean),
+          ...(thumb ? [thumb] : []),
+        ])
       : list.child((() => {
           const empty = this.emptyMessage();
-          return div().p(12).text_size(12).text_color(empty.bad ? t.blocked : t.dim).child(empty.text);
+          return this.stateBlock(t, empty.title, empty.hint, empty.bad);
         })());
 
     const header = h_flex()
@@ -1187,13 +1298,24 @@ export default class Search extends View {
       .items_center()
       .gap(8)
       .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Search"))
-      .child(this.tab(t, "files", "Files"))
-      .child(this.tab(t, "grep", "Content"))
+      .child(h_flex()
+        .id("sr-types")
+        .flex_none()
+        .items_center()
+        .gap(2)
+        .p(2)
+        .rounded(7)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .child(this.tab(t, "files", "Files"))
+        .child(this.tab(t, "grep", "Content")))
       .child(this.hiddenTab(t))
       .child(this.scopeTab(t))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.cwd ?? ""))
       .child(div().flex_none().text_size(11).text_color(t.dim).child(this.status()))
-      .child(div().id("search-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer()
+      .child(this.openChip(t))
+      .child(div().id("search-esc").px(6).py(2).rounded(5).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click(() => this.close())
         .child("Esc"));
@@ -1234,7 +1356,12 @@ export default class Search extends View {
 
     return v_flex()
       .id("search")
+      .key_context("SearchNv1")
       .track_focus(this.handle)
+      .on_action("search_nv1_toggle_mode", (_e, cx) => {
+        cx.stop_propagation();
+        this.toggleMode(cx);
+      })
       .on_key_down((e, cx) => this.key(e, cx))
       .on_mouse_down("left", (_e, cx) => this.keepFocus(cx))
       .w_full()
@@ -1245,8 +1372,6 @@ export default class Search extends View {
       .text_size(13)
       .child(header)
       .child(input)
-      .child(body)
-      .child(h_flex().flex_none().justify_end().text_size(11).text_color(t.dim)
-        .child("↑↓ move · ↵ open in nvim · ctrl+↵ open in editor tab · tab files/content · esc close"));
+      .child(body);
   }
 }
