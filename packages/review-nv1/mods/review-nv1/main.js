@@ -7,9 +7,9 @@
 // resolved when the copy starts — from the focused pane in a dialog, from the tab's space
 // (or the props the dialog passes) in a tab — and stays fixed there.
 
-import { View, div, PathBuilder } from "gpui-kit";
+import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, theme, settings, props, closeOverlay, run, shared, setShared, watchFolder, checking, window as app, readTextFile } from "herdr";
+import { spaces, panes, focused, exec, theme, settings, props, closeOverlay, run, shared, setShared, checking, readTextFile } from "herdr";
 import { layout as layoutLanes, TOP, MID, BOTTOM } from "./lanes.js";
 import * as git from "./git.js";
 import * as diff from "./diff.js";
@@ -23,9 +23,8 @@ const NARROW = 620;         // under this the diff column hides
 const SPLIT_MIN = 780;      // under this `split` falls back to unified
 const ROW = 24;             // commit row height
 const FILE_ROW = 22;        // file row height under a commit
-const DETAIL_ROW = 18;      // folder/file row height inside the expanded detail
+const DETAIL_ROW = 22;      // folder/file row height inside the expanded detail
 const LANE = 12, PAD = 8, MAX_LANES = 6;
-const REFRESH_MS = 3000;
 const LANE_COLORS = ["ansi2", "ansi4", "ansi5", "ansi3", "ansi6", "ansi1"];
 
 // Run a program and turn "could not start" into a result with a negative code.
@@ -97,6 +96,13 @@ export default class ReviewNv1 extends View {
 
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
+    this.focusArea = "commits";   // "commits" | "diff": where Enter moved the keyboard
+    this.diffCursor = 0;          // row of the diff the keyboard scroll follows
+    this.diffCount = 0;
+    this.diffRowH = 20;
+    this.diffScrollY = 0;         // manual vertical scroll of the diff (written px)
+    this.diffX = 0;               // manual horizontal scroll of the diff
+    this.diffView = null;         // { w, h } of the diff viewport from on_size_change
     this.size = null;
     this.width = 900;
     this.paneId = null;
@@ -137,7 +143,6 @@ export default class ReviewNv1 extends View {
     this.diffLoading = false;
 
     this.paths = new Map();
-    this.watchStarted = false;
 
     if (checking()) return;
     this.handle.focus();
@@ -167,42 +172,19 @@ export default class ReviewNv1 extends View {
       this.root = top.stdout.trim();
       this.on = base.on ?? null;
       this.repoName = baseName(this.root);
-      this.startWatch(cx);
       await this.refreshNow(cx);
     });
-    cx.timer.every(REFRESH_MS, (cx) => {
-      if (app()?.visible !== false) this.refresh(cx);
-    });
   }
 
-  startWatch(cx) {
-    if (this.watchStarted || !this.root) return;
-    this.watchStarted = true;
-    const root = this.root;
-    cx.spawn(async (cx) => {
-      for (;;) {
-        try {
-          await watchFolder(root);
-        } catch {
-          break; // too many folders or gone: the timer keeps refreshing
-        }
-        if (this.root !== root) break;
-        this.refresh(cx);
-      }
-    });
-  }
-
-  refresh(cx) {
-    if (!this.root || this.busy) return;
-    cx.spawn(async (cx) => {
-      await this.refreshNow(cx);
-      cx.notify();
-    });
-  }
-
+  // Reads everything again on demand (the ⟳ button or `r`): clears the caches so the
+  // selected commit, the expanded one and the shown diff are read fresh.
   forceRefresh(cx) {
     if (!this.root) return;
     this.patchLoaded = null;
+    this.commitFiles.clear();
+    this.commitFilesLoading.clear();
+    this.commitMeta.clear();
+    this.commitMetaLoading.clear();
     cx.spawn(async (cx) => {
       await this.refreshNow(cx);
       cx.notify();
@@ -294,7 +276,12 @@ export default class ReviewNv1 extends View {
         this.fileAt = Math.max(0, Math.min(this.fileAt, Math.max(0, files.length - 1)));
       }
       if (sel) this.ensureFiles(sel, cx);
-      if (sel?.kind === "commit" && this.expanded[sel.sha]) this.ensureMeta(sel.sha, cx);
+      for (const key of Object.keys(this.expanded)) {
+        if (key === "work") continue;
+        this.ensureFiles({ kind: "commit", sha: key }, cx);
+        this.ensureMeta(key, cx);
+      }
+      if (this.view) this.ensureFiles(this.view.sel, cx);
       if (this.view && (!this.view.sel
         || (this.view.sel.kind === "work" && !dirty)
         || (this.view.sel.kind === "commit" && !alive.has(this.view.sel.sha)))) {
@@ -333,6 +320,10 @@ export default class ReviewNv1 extends View {
       this.commitFilesLoading.delete(sha);
       if (this.root !== root) return;
       this.commitFiles.set(sha, files);
+      if (this.view && this.view.sel.kind === "commit" && this.view.sel.sha === sha) {
+        this.patchLoaded = null;
+        this.loadPatch(cx);
+      }
       this.maybeApplyWantedPath(cx);
       this.revealSelection();
       cx.notify();
@@ -379,6 +370,7 @@ export default class ReviewNv1 extends View {
   select(sel, cx) {
     if (sameSel(this.sel, sel)) return;
     this.sel = sel;
+    this.focusArea = "commits";
     this.wantedPath = null;
     this.onFile = false;
     this.fileAt = 0;
@@ -409,6 +401,7 @@ export default class ReviewNv1 extends View {
       return;
     }
     this.wantedPath = null;
+    this.focusArea = "commits";
     this.expanded = { [selKey(sel)]: true };
     this.sel = sel;
     this.onFile = false;
@@ -424,6 +417,7 @@ export default class ReviewNv1 extends View {
     const files = this.filesFor(sel);
     if (!files || !files.length) return;
     this.sel = sel;
+    this.focusArea = "commits";
     this.onFile = true;
     this.fileAt = Math.max(0, Math.min(i, files.length - 1));
     this.showFile(cx);
@@ -432,6 +426,9 @@ export default class ReviewNv1 extends View {
   showFile(cx) {
     if (!this.sel) return;
     this.view = { sel: this.sel, file: this.fileAt };
+    this.diffCursor = 0;
+    this.diffScrollY = 0;
+    this.diffX = 0;
     this.patchRows = [];
     this.splitRows = [];
     this.patchLoaded = null;
@@ -495,6 +492,8 @@ export default class ReviewNv1 extends View {
       this.patchRows = rows;
       this.splitRows = diff.toSplit(rows);
       this.diffLoading = false;
+      this.diffScrollY = 0;
+      this.diffX = 0;
       cx.notify();
     });
   }
@@ -643,10 +642,16 @@ export default class ReviewNv1 extends View {
     }
   }
 
-  toggleMode(cx) {
-    this.mode = this.mode === "split" ? "unified" : "split";
-    setShared("review-nv1.mode", this.mode);
+  setMode(mode, cx) {
+    if (mode !== "split" && mode !== "unified") return;
+    if (this.mode === mode) return;
+    this.mode = mode;
+    setShared("review-nv1.mode", mode);
     cx.notify();
+  }
+
+  toggleMode(cx) {
+    this.setMode(this.mode === "split" ? "unified" : "split", cx);
   }
 
   openEditor(cx) {
@@ -736,6 +741,37 @@ export default class ReviewNv1 extends View {
     cx.notify();
   }
 
+  enterDiff(cx) {
+    this.focusArea = "diff";
+    this.diffCursor = 0;
+    this.diffScrollY = 0;
+    this.diffX = 0;
+    cx.notify();
+  }
+
+  moveDiffCursor(delta, cx) {
+    const n = this.diffCount;
+    if (!n) return;
+    const h = this.diffRowH || 20;
+    const viewH = this.diffView?.h || 400;
+    const first = Math.floor(this.diffScrollY / h);
+    if (this.diffCursor < first || this.diffCursor > first + Math.floor(viewH / h)) {
+      this.diffCursor = Math.max(0, Math.min(n - 1, first));
+    }
+    this.diffCursor = Math.max(0, Math.min(n - 1, this.diffCursor + delta));
+    const y = this.diffCursor * h;
+    if (y < this.diffScrollY) this.diffScrollY = y;
+    else if (y + h > this.diffScrollY + viewH) this.diffScrollY = y + h - viewH;
+    this.diffScrollY = Math.max(0, Math.min(this.diffScrollY, Math.max(0, n * h - viewH)));
+    cx.notify();
+  }
+
+  moveDiffPage(dir, cx) {
+    const h = this.diffRowH || 20;
+    const viewH = this.diffView?.h || 400;
+    this.moveDiffCursor(dir * Math.max(1, Math.floor(viewH / h) - 1), cx);
+  }
+
   key(e, cx) {
     if (e.modifiers?.control || e.modifiers?.platform || e.modifiers?.alt) return;
     const k = e.key;
@@ -743,8 +779,28 @@ export default class ReviewNv1 extends View {
       if (this.isModal) {
         cx.stop_propagation();
         closeOverlay(this.overlay);
+      } else if (this.focusArea === "diff") {
+        cx.stop_propagation();
+        this.focusArea = "commits";
+        this.revealSelection();
+        cx.notify();
       }
       return;
+    }
+    if (this.focusArea === "diff") {
+      if (k === "up" || k === "k") { cx.stop_propagation(); this.moveDiffCursor(-1, cx); return; }
+      if (k === "down" || k === "j") { cx.stop_propagation(); this.moveDiffCursor(1, cx); return; }
+      if (k === "pageup") { cx.stop_propagation(); this.moveDiffPage(-1, cx); return; }
+      if (k === "pagedown") { cx.stop_propagation(); this.moveDiffPage(1, cx); return; }
+      if (k === "home") { cx.stop_propagation(); this.moveDiffCursor(-this.diffCount, cx); return; }
+      if (k === "end") { cx.stop_propagation(); this.moveDiffCursor(this.diffCount, cx); return; }
+      if (k === "enter") {
+        cx.stop_propagation();
+        this.focusArea = "commits";
+        this.revealSelection();
+        cx.notify();
+        return;
+      }
     }
     if (k === "up" || k === "down") {
       cx.stop_propagation();
@@ -758,6 +814,10 @@ export default class ReviewNv1 extends View {
     }
     if (k === "enter") {
       cx.stop_propagation();
+      if (this.onFile && this.sel && this.expanded[selKey(this.sel)]) {
+        this.enterDiff(cx);
+        return;
+      }
       this.toggleOpen(cx);
       return;
     }
@@ -862,28 +922,47 @@ export default class ReviewNv1 extends View {
   }
 
   renderHeader(t) {
-    const chip = (id, label, opts = {}) => {
-      const el = div().id(id).px(7).py(2).rounded(5).border_1().border_color(t.border).text_size(10.5).text_color(t.dim);
-      if (opts.active) el.bg(t.hover).text_color(t.foreground).font_semibold();
-      if (opts.onClick) el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(opts.onClick);
-      return el.child(label);
-    };
-    const modeLabel = this.mode === "split" ? "Split" : "Unified";
-    const shown = this.view?.sel ?? this.sel;
+    const mono = settings()?.font_family ?? "monospace";
+    const seg = (mode, label) => div().id(`review-mode-${mode}`)
+      .px(9).py(3).rounded(5).text_size(11.5).cursor_pointer()
+      .when(this.mode === mode, (e) => e.bg(t.hover).text_color(t.foreground).font_semibold())
+      .when(this.mode !== mode, (e) => e.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
+      .on_click((_e, cx) => this.setMode(mode, cx))
+      .child(label);
+    const action = (id, label, tip, onClick, strong) => h_flex().id(id).h(24).px(8).gap(4).items_center().rounded(6)
+      .border_1().border_color(strong ? t.accent : t.border).text_size(10.5).cursor_pointer().tooltip(tip)
+      .when(strong, (e) => e.bg(t.hover).text_color(t.foreground))
+      .when(!strong, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click(onClick)
+      .child(label);
+    const keycap = (id, label, onClick) => div().id(id).px(6).py(2).rounded(5).border_1().border_color(t.border)
+      .text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(onClick).child(label);
     return h_flex()
       .flex_none()
       .items_center()
-      .gap(8)
-      .h(28)
-      .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Review"))
-      .when(Boolean(this.repoName), (el) => el.child(div().text_size(11.5).text_color(t.muted).child(this.repoName)))
-      .when(Boolean(this.branch), (el) => el.child(chip("review-branch", this.branch)))
-      .when(Boolean(this.head), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(this.head.slice(0, 7))))
-      .child(div().flex_1())
-      .when(Boolean(shown), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(shown.kind === "work" ? "Uncommitted changes" : shown.sha.slice(0, 7))))
-      .child(chip("review-mode", modeLabel, { active: this.mode === "split", onClick: (_e, cx) => this.toggleMode(cx) }))
-      .when(this.isModal, (el) => el.child(chip("review-to-tab", "Tab ↗", { onClick: (_e, cx) => this.toTab(cx) })))
-      .when(this.isModal, (el) => el.child(chip("review-esc", "Esc", { onClick: () => closeOverlay(this.overlay) })));
+      .gap(10)
+      .min_w(0)
+      .pb(6)
+      .border_b(1)
+      .border_color(t.border)
+      .child(div().flex_none().text_size(15).font_semibold().text_color(t.foreground).child("Review"))
+      .child(h_flex().flex_1().min_w(0).items_center().gap(8)
+        .when(Boolean(this.repoName), (el) => el.child(div().flex_none().max_w(200).min_w(0).truncate().text_size(12)
+          .text_color(t.muted).tooltip(this.root ?? "").child(this.repoName)))
+        .when(Boolean(this.branch), (el) => el.child(h_flex().flex_none().max_w(180).min_w(0).h(19).px(6).gap(4).items_center().rounded(9)
+          .bg(t.accent).text_color(t.accent_foreground).font_semibold().text_size(10.5).tooltip(this.branch)
+          .child(svg("mods/review-nv1/branch.svg").size(11).flex_none())
+          .child(div().min_w(0).truncate().child(this.branch))))
+        .when(Boolean(this.head), (el) => el.child(div().flex_none().px(5).py(1).rounded(4).border_1().border_color(t.border)
+          .text_size(10).font_family(mono).text_color(t.dim).tooltip(this.head).child(this.head.slice(0, 7)))))
+      .child(h_flex().flex_none().items_center().gap(6)
+        .child(h_flex().flex_none().items_center().gap(1).p(2).rounded(7).border_1().border_color(t.border).bg(t.background)
+          .child(seg("split", "Split"))
+          .child(seg("unified", "Unified")))
+        .child(action("review-refresh", div().text_size(12).child("⟳"), "Refresh (r)", (_e, cx) => this.forceRefresh(cx), false))
+        .when(this.isModal, (el) => el.child(action("review-to-tab", "Tab ↗", "Open in a tab (t)", (_e, cx) => this.toTab(cx), true)))
+        .when(this.isModal, (el) => el.child(keycap("review-esc", "Esc", () => closeOverlay(this.overlay)))));
   }
 
   refPill(t, p) {
@@ -920,12 +999,6 @@ export default class ReviewNv1 extends View {
     return out;
   }
 
-  metaLine(label, value, t) {
-    return h_flex().items_start().gap(4).flex_none().w_full()
-      .child(div().flex_none().text_size(10).text_color(t.dim).child(`${label}:`))
-      .child(div().flex_1().min_w(0).text_size(10).text_color(t.muted).child(value));
-  }
-
   renderTreeRows(nodes, t, depth, cx, sel, out) {
     const key = selKey(sel);
     const selected = sameSel(this.sel, sel);
@@ -940,7 +1013,7 @@ export default class ReviewNv1 extends View {
         const path = cur.path;
         const collapsed = Boolean(this.collapsedDirs[path]);
         const label = chain.map((n) => n.name).join(" / ");
-        out.push(h_flex().id(`review-dir-${path}`).h(DETAIL_ROW).flex_none().gap(4).items_center().pl(6 + depth * 12).pr(6).rounded(4).cursor_pointer()
+        out.push(h_flex().id(`review-dir-${path}`).h(DETAIL_ROW).flex_none().gap(4).items_center().pl(depth * 14).pr(4).rounded(4).cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
             if (this.collapsedDirs[path]) delete this.collapsedDirs[path];
@@ -948,8 +1021,8 @@ export default class ReviewNv1 extends View {
             this.revealSelection();
             cx.notify();
           })
-          .child(div().flex_none().w(8).text_size(8.5).text_color(t.dim).child(collapsed ? "▸" : "▾"))
-          .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(label)));
+          .child(div().flex_none().w(8).text_size(9.5).text_color(t.dim).child(collapsed ? "▸" : "▾"))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(label)));
         if (!collapsed) this.renderTreeRows(cur.children, t, depth + 1, cx, sel, out);
       } else {
         const f = node.file;
@@ -958,13 +1031,13 @@ export default class ReviewNv1 extends View {
         // VS Code's semantic colors for changed files: added green, modified amber, deleted red.
         const nameColor = state === "A" || state === "U" ? t.ansi2 : state === "D" ? t.ansi1 : state === "M" ? t.ansi3 : state === "R" || state === "C" ? t.ansi4 : t.muted;
         const added = state === "A" || state === "U";
-        const row = h_flex().id(`review-file-${key}-${node.index}`).h(DETAIL_ROW).flex_none().gap(5).items_center().pl(6 + depth * 12).pr(6).rounded(4).cursor_pointer()
+        const row = h_flex().id(`review-file-${key}-${node.index}`).h(DETAIL_ROW).flex_none().gap(6).items_center().pl(depth * 14).pr(4).rounded(4).cursor_pointer()
           .when(active, (e) => e.bg(t.selected)).when(!active, (e) => e.hover((s) => s.bg(t.hover)))
           .on_click((_e, cx) => this.pickFile(sel, node.index, cx))
           .tooltip(f.path);
-        row.child(div().flex_none().max_w("70%").min_w(0).truncate().text_size(10.5).text_color(nameColor).child(node.name));
+        row.child(div().flex_none().max_w("70%").min_w(0).truncate().text_size(12).text_color(nameColor).child(node.name));
         if (!added && (f.add || f.del)) {
-          row.child(h_flex().flex_none().gap(3).items_center().text_size(9.5).text_color(t.dim)
+          row.child(h_flex().flex_none().gap(3).items_center().text_size(10.5).text_color(t.dim)
             .child("(")
             .when(Boolean(f.add), (e) => e.child(div().text_color(t.ansi2).child(`+${f.add}`)))
             .when(Boolean(f.add) && Boolean(f.del), (e) => e.child(" | "))
@@ -979,50 +1052,43 @@ export default class ReviewNv1 extends View {
 
   renderDetail(sel, t, cx, gutterLines, graphW) {
     const files = this.filesFor(sel);
-    const gutter = div().relative().w(graphW).flex_none().mr(6);
+    const gutter = div().relative().w(graphW).flex_none();
     for (const line of gutterLines) {
       gutter.child(div().absolute().left(this.laneX(line.lane) - 0.75).top(0).bottom(0).w(1.5).bg(line.color));
     }
-    const left = v_flex().w("40%").flex_none().min_w(0).gap(1).pr(6);
+    const body = v_flex().flex_1().min_w(0).gap(1).pl(8).border_l(1).border_color(t.border);
     if (sel.kind === "work") {
-      left.child(div().text_size(10).font_medium().text_color(t.muted).child("Uncommitted changes"));
-      left.child(this.metaLine("Staged", String(this.status.staged), t));
-      left.child(this.metaLine("Unstaged", String(this.status.unstaged), t));
-      left.child(this.metaLine("Untracked", String(this.status.untracked), t));
+      const parts = [];
+      if (this.status.staged) parts.push(`${this.status.staged} staged`);
+      if (this.status.unstaged) parts.push(`${this.status.unstaged} unstaged`);
+      if (this.status.untracked) parts.push(`${this.status.untracked} untracked`);
+      body.child(div().flex_none().min_w(0).truncate().text_size(11).text_color(t.muted)
+        .child(`Uncommitted changes · ${parts.join(" · ") || `${files?.length ?? 0} files`}`));
     } else {
       const meta = this.commitMeta.get(sel.sha);
       if (!meta) {
-        left.child(div().text_size(10).text_color(t.dim).child("Loading commit…"));
+        body.child(div().flex_none().text_size(11).text_color(t.dim).child("Loading commit…"));
       } else {
-        left.child(this.metaLine("Commit", meta.sha, t));
-        left.child(this.metaLine("Parents", meta.parents.join(" ") || "—", t));
-        left.child(this.metaLine("Author", `${meta.author} <${meta.authorEmail}>`, t));
-        left.child(this.metaLine("Committer", `${meta.committer} <${meta.committerEmail}>`, t));
-        left.child(this.metaLine("Date", this.formatDate(meta.authorDate), t));
-        left.child(div().h(3).flex_none());
-        for (const line of (meta.message || "").split("\n")) {
-          left.child(div().flex_none().text_size(10.5).text_color(t.muted).child(line || " "));
-        }
+        const short = (sha) => String(sha).slice(0, 7);
+        const parents = meta.parents.length ? ` · parents ${meta.parents.map(short).join(", ")}` : "";
+        const line = `${meta.author} · ${this.formatDate(meta.authorDate)} · ${short(meta.sha)}${parents}`;
+        const tip = `Commit ${meta.sha} · Author ${meta.author} <${meta.authorEmail}> · Committer ${meta.committer} <${meta.committerEmail}>`;
+        body.child(div().flex_none().min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(tip).child(line));
+        const msg = (meta.message || "").split("\n");
+        msg.forEach((text, i) => body.child(div().flex_none().min_w(0).text_size(11.5).text_color(i === 0 ? t.muted : t.dim).child(text || " ")));
       }
     }
-    const right = v_flex().flex_1().min_w(0).gap(0);
     if (!files) {
-      right.child(div().h(DETAIL_ROW).flex_none().flex().items_center().pl(2).text_size(10).text_color(t.dim).child("Loading files…"));
+      body.child(div().h(DETAIL_ROW).flex_none().flex().items_center().text_size(11).text_color(t.dim).child("Loading files…"));
     } else if (!files.length) {
-      right.child(div().h(DETAIL_ROW).flex_none().flex().items_center().pl(2).text_size(10).text_color(t.dim).child("No files"));
+      body.child(div().h(DETAIL_ROW).flex_none().flex().items_center().text_size(11).text_color(t.dim).child("No files"));
     } else {
-      const tree = buildFileTree(files);
       const out = [];
-      this.renderTreeRows(tree, t, 0, cx, sel, out);
-      right.children(out);
+      this.renderTreeRows(buildFileTree(files), t, 0, cx, sel, out);
+      body.child(div().h(2).flex_none());
+      for (const row of out) body.child(row);
     }
-    return h_flex().flex_none().w_full().items_stretch().gap(0).py(4).px(4).rounded(4)
-      .bg(t.background).border_1().border_color(t.border)
-      .child(gutter)
-      .child(left)
-      .child(div().w(1).flex_none().bg(t.border))
-      .child(div().w(6).flex_none())
-      .child(right);
+    return h_flex().flex_none().w_full().items_stretch().gap(0).py(3).child(gutter).child(body);
   }
 
   renderCommits(t, cx) {
@@ -1184,6 +1250,11 @@ export default class ReviewNv1 extends View {
         .text_color(current.state === "A" || current.state === "U" ? t.ansi2 : t.ansi1).child(current.state)))
       .when(Boolean(current.add), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${current.add}`)))
       .when(Boolean(current.del), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${current.del}`)))
+      .child(div().id("review-editor").flex_none().px(7).py(2).rounded(5).text_size(10.5).cursor_pointer()
+        .border_1().border_color(t.border).text_color(t.muted).tooltip("Open in editor-nv1 (o)")
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.openEditor(cx))
+        .child("Editor ↗"))
       .child(div().id("review-viewed").flex_none().px(7).py(2).rounded(5).text_size(10.5).cursor_pointer()
         .border_1().border_color(viewed ? t.accent : t.border)
         .when(viewed, (e) => e.bg(t.hover).text_color(t.accent))
@@ -1196,41 +1267,96 @@ export default class ReviewNv1 extends View {
       body = empty("Loading diff…");
     } else {
       const split = this.mode === "split" && !opts.narrow && (opts.width ?? 0) >= SPLIT_MIN;
-      const items = [];
+      const half = split ? (opts.width > 0 ? Math.floor((opts.width - 20) / 2) : 320) : 0;
       let longest = 20;
       if (split) {
-        const half = opts.width > 0 ? Math.floor((opts.width - 20) / 2) : 320;
         for (const item of this.splitRows) {
-          if (item.type === "wide") {
-            items.push(this.unifiedRow(t, item.row, rowH, size, lang));
-            longest = Math.max(longest, item.row.text.length);
-            continue;
-          }
-          const l = item.left, r = item.right;
-          longest = Math.max(longest, (l?.text?.length ?? 0) + 6, (r?.text?.length ?? 0) + 6);
-          items.push(h_flex().w_full().flex_none().min_w(0)
-            .child(this.splitCell(t, l, "left", rowH, half, size, lang))
-            .child(div().w(1).h(rowH).flex_none().bg(t.border))
-            .child(this.splitCell(t, r, "right", rowH, half, size, lang)));
+          if (item.type === "wide") longest = Math.max(longest, item.row.text.length);
+          else longest = Math.max(longest, (item.left?.text?.length ?? 0) + 6, (item.right?.text?.length ?? 0) + 6);
         }
       } else {
-        for (const row of this.patchRows) {
-          items.push(this.unifiedRow(t, row, rowH, size, lang));
-          longest = Math.max(longest, row.text.length);
-        }
+        for (const row of this.patchRows) longest = Math.max(longest, row.text.length);
       }
       const minW = Math.max(260, Math.round(longest * size * 0.62) + 70 + (split ? 60 : 0));
-      body = div().relative().flex_1().min_h(0).min_w(0)
-        .child(div().id("review-diff").absolute().inset_0().overflow_scroll()
-          .child(v_flex().w_full().min_w(minW).font_family(mono).children(items)))
-        .child(Scrollbar.vertical("review-diff").absolute().inset_0());
+      const count = split ? this.splitRows.length : this.patchRows.length;
+      this.diffCount = count;
+      this.diffRowH = rowH;
+      if (this.diffCursor >= count) this.diffCursor = Math.max(0, count - 1);
+      const viewW = this.diffView?.w ?? (opts.width || 600);
+      const viewH = this.diffView?.h ?? 400;
+      const maxY = Math.max(0, count * rowH - viewH);
+      const maxX = Math.max(0, minW - viewW);
+      this.diffScrollY = Math.max(0, Math.min(this.diffScrollY, maxY));
+      this.diffX = Math.max(0, Math.min(this.diffX, maxX));
+      const focused = this.focusArea === "diff";
+      const rowEl = (i) => {
+        let inner;
+        if (split) {
+          const item = this.splitRows[i];
+          if (item.type === "wide") {
+            inner = this.unifiedRow(t, item.row, rowH, size, lang);
+          } else {
+            inner = h_flex().w_full().h(rowH).flex_none().min_w(0)
+              .child(this.splitCell(t, item.left, "left", rowH, half, size, lang))
+              .child(div().w(1).h(rowH).flex_none().bg(t.border))
+              .child(this.splitCell(t, item.right, "right", rowH, half, size, lang));
+          }
+        } else {
+          inner = this.unifiedRow(t, this.patchRows[i], rowH, size, lang);
+        }
+        return div().w_full().h(rowH).flex_none()
+          .border_l(2).border_color(focused && i === this.diffCursor ? t.accent : "#00000000")
+          .child(inner);
+      };
+      const first = Math.max(0, Math.floor(this.diffScrollY / rowH));
+      const last = Math.min(count, Math.ceil((this.diffScrollY + viewH) / rowH) + 1);
+      const vis = [];
+      for (let i = first; i < last; i++) {
+        vis.push(div().absolute().left(-this.diffX).top(i * rowH - this.diffScrollY).w(minW).h(rowH).flex_none().child(rowEl(i)));
+      }
+      const thumbH = maxY > 0 ? Math.max(24, Math.round((viewH - 8) * viewH / (count * rowH))) : 0;
+      const thumbTop = maxY > 0 ? 4 + Math.round((this.diffScrollY / maxY) * Math.max(0, viewH - 8 - thumbH)) : 0;
+      const thumbW = maxX > 0 ? Math.max(24, Math.round((viewW - 8) * viewW / minW)) : 0;
+      const thumbLeft = maxX > 0 ? 4 + Math.round((this.diffX / maxX) * Math.max(0, viewW - 8 - thumbW)) : 0;
+      body = div().relative().flex_1().min_h(0).min_w(0).overflow_hidden()
+        .on_size_change((size, cx) => {
+          const z = Number(settings()?.zoom) || 1;
+          const w = size.width / z, h = size.height / z;
+          if (this.diffView && Math.abs(this.diffView.w - w) < 0.5 && Math.abs(this.diffView.h - h) < 0.5) return;
+          this.diffView = { w, h };
+          cx.notify();
+        })
+        .on_scroll_wheel((e, cx) => {
+          const ny = Math.max(0, Math.min(maxY, this.diffScrollY - e.delta.y));
+          const nx = Math.max(0, Math.min(maxX, this.diffX - e.delta.x));
+          if (ny === this.diffScrollY && nx === this.diffX) return;
+          this.diffScrollY = ny;
+          this.diffX = nx;
+          if (this.focusArea === "diff") {
+            const at = Math.max(0, Math.min(count - 1, Math.floor(this.diffScrollY / rowH)));
+            const lastVisible = at + Math.max(1, Math.floor(viewH / rowH)) - 1;
+            if (this.diffCursor < at || this.diffCursor > lastVisible) this.diffCursor = at;
+          }
+          cx.notify();
+        })
+        .on_mouse_down("left", (_e, cx) => {
+          if (this.focusArea !== "diff") {
+            this.focusArea = "diff";
+            cx.notify();
+          }
+        })
+        .child(div().relative().w_full().h(count * rowH).font_family(mono).children(vis))
+        .when(thumbH > 0, (el) => el.child(div().absolute().right(2).top(thumbTop).w(3).h(thumbH).rounded(2).bg(t.border)))
+        .when(thumbW > 0, (el) => el.child(div().absolute().bottom(2).left(thumbLeft).h(3).w(thumbW).rounded(2).bg(t.border)));
     }
 
     return v_flex().flex_1().h_full().min_w(0).min_h(0).gap(6).child(header).child(body);
   }
 
   renderFooter(t) {
-    const parts = ["↑↓ commit", "Enter files", "j/k file", "v viewed", "m seen", "s split", "o editor-nv1", "r refresh"];
+    const parts = this.focusArea === "diff"
+      ? ["↑↓/PgUp/PgDn scroll", "Home/End", "Enter commits", "v viewed", "s split", "o editor-nv1", "r refresh"]
+      : ["↑↓ commit", "Enter files", "j/k file", "v viewed", "m seen", "s split", "o editor-nv1", "r refresh"];
     if (this.isModal) parts.push("t tab", "Esc close");
     return div().flex_none().text_size(10.5).text_color(t.dim).truncate().child(parts.join("   "));
   }
