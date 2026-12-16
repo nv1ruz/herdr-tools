@@ -24,7 +24,7 @@ Mod packages have no `layouts/` folder: they are pieces added to an existing lay
 | Package | What it adds |
 | --- | --- |
 | [`packages/search-nv1/`](packages/search-nv1/) | Native file/content search overlay from the focused terminal's folder, with a syntax-coloured preview. |
-| [`packages/editor-nv1/`](packages/editor-nv1/) | Editable text editor pane: tabs, drafts, save, find/replace, Markdown preview, and a git change strip. |
+| [`packages/editor-nv1/`](packages/editor-nv1/) | Editable text editor pane: tabs, drafts, save, find/replace, same-word jump, Markdown preview, git change strip, and Copy Path on tab right-click. |
 | [`packages/editor-links-nv1/`](packages/editor-links-nv1/) | Ctrl/Cmd-click a file path in a terminal to open it in `editor-nv1` at that line. |
 
 - `editor-links-nv1` requires `editor-nv1` (install both).

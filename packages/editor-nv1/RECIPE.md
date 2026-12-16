@@ -1,6 +1,6 @@
 # Editor
 
-A text editor pane for Herdr: open files as tabs, edit with drafts kept until saved, find and replace, preview Markdown, and see a strip of changes against the last git commit.
+A text editor pane for Herdr: open files as tabs, edit with drafts kept until saved, find and replace, step through the same word, preview Markdown, copy tab paths, and see a strip of changes against the last git commit.
 
 ![Editor](preview.png)
 
@@ -22,7 +22,7 @@ A text editor pane for Herdr: open files as tabs, edit with drafts kept until sa
 - Find (`Ctrl+F`) searches the active text with match case and regular expression toggles; Enter / Shift+Enter or `Ctrl+G` / `Ctrl+Shift+G` step through matches, and the `Go to line N` row shows the current match's line: click it or press `Ctrl+Enter` to put the keyboard in the text at the match. Replace (`Ctrl+Alt+F` or the replace row opened via its arrow button) replaces one or all matches; Replace all is a single undo step. `Esc` closes the find bar.
 - Markdown files open in **Preview** by default; `Code` switches to the editable source and `Ctrl+Shift+V` toggles between them. Preview renders the current draft with Herdr's native Markdown view and is scrollable/selectable; leaving Preview focuses the text. Formatted buttons wrap selections/insert Markdown for bold, italic, strike, inline code, links, bullet/numbered/task lists; Enter continues a list item. Line commands move lines (`Alt+Up/Down`), duplicate (`Ctrl+Shift+D`) and comment/uncomment (`Ctrl+/`). `Ctrl+D` selects the word under the cursor; pressing it again moves the single selection to the next place that word is found, wrapping around — it does not add cursors.
 - A tracked file is compared against its blob at `HEAD` (`git rev-parse HEAD:./name` + `git cat-file blob`); the diff is computed from the draft, so unsaved edits show too. Clicking a mark, `± N`, `Alt+F3` or `Alt+Shift+F3` selects the change and brings it into view; `change()` leaves Preview first. Untracked files show `not tracked in git` and no marks.
-- `Wrap` toggles soft wrap per file; `Pin` keeps a tab first/immutable and hides its close ×. The pane's header name follows the active file (or `Editor`).
+- `Wrap` toggles soft wrap per file; `Pin` protects a tab from closing and hides its close ×. The pane's header name follows the active file (or `Editor`).
 - The pane accepts external requests in `shared("editor-nv1.open")` with `{ pane?, tab?, path, on?, line?, select?, at }`: a request is taken by the matching pane/tab, cleared, and opens the file at the line/column.
 
 ## Built from
@@ -35,7 +35,7 @@ A text editor pane for Herdr: open files as tabs, edit with drafts kept until sa
   - `remote-save.js` — reads the remote base through `sh`, writes chunks to a temp file, then copies over the target.
   - `input-keys.js` — installs `mod:editor-nv1 > Input` bindings with `cx.bind_keys` and watches `keys()` for changes.
 - **Herdr APIs:** `EditorState`/`Editor`, `InputState`/`Input`, `TextView.markdown`, `readTextFile`, `writeTextFile`, `exec`, `run`, `theme`, `settings`, `props`, `shared`, `setShared`, `nextCommand`, `notify`, `checking`, `panes`, `spaces`, `pickFiles`, `openOverlay`, `closeOverlay`, `window`, `localStorage`; the menu overlay copies with `Context.write_to_clipboard`.
-- **Commands / processes:** `tab.new`, `pane.rename`, `pane.focus`, `git rev-parse`, `git cat-file`, `sh` via `exec` for remote writes; `picker` is Herdr's native `pickFiles`. Nothing is installed or fetched from the network.
+- **Commands / processes:** `tab.new`, `pane.rename`, `git rev-parse`, `git cat-file`, `sh` via `exec` for remote writes; `picker` is Herdr's native `pickFiles`. Nothing is installed or fetched from the network.
 - **Keys snippet (`keys.json`):**
 
   ```json
