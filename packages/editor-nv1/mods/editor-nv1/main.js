@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextView } from "gpui-base";
-import { props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, checking, panes, pickFiles, run, window as app } from "herdr";
+import { props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, checking, panes, spaces, pickFiles, openOverlay, closeOverlay, run, window as app } from "herdr";
 import * as text from "./text.js";
 import * as changes from "./changes.js";
 import { writeRemote } from "./remote-save.js";
@@ -15,7 +15,9 @@ const OPEN = "editor-nv1.open";
 const STORE = "state";
 const MOST = 400000;
 const STASH_AFTER = 800;
-const MARK_AFTER = 200;
+const STATS_AFTER = 250;
+const FIND_AFTER = 120;
+const DIFF_AFTER = 350;
 const LOOK_EVERY = 4000;
 const AROUND = 3, MOVE_AFTER = 40;
 const MARK = 4;
@@ -51,25 +53,42 @@ function badge(name, t) {
 }
 
 function textInfo(text) {
-  const endings = text.match(/\r\n|\n|\r/g) ?? [];
-  const kinds = new Set(endings);
-  const eol = kinds.size > 1 ? "Mixed line endings" : ({ "\r\n": "CRLF", "\n": "LF", "\r": "CR" })[endings[0]];
-  const pairs = text.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0;
-  return { lines: endings.length + 1, chars: text.length - pairs, eol: eol ?? "" };
+  let lines = 1, crlf = 0, lf = 0, cr = 0, pairs = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 13) {
+      if (text.charCodeAt(i + 1) === 10) { crlf++; i++; }
+      else cr++;
+      lines++;
+    } else if (c === 10) { lf++; lines++; }
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { pairs++; i++; }
+    }
+  }
+  const kinds = (crlf ? 1 : 0) + (lf ? 1 : 0) + (cr ? 1 : 0);
+  const eol = kinds > 1 ? "Mixed line endings" : crlf ? "CRLF" : lf ? "LF" : cr ? "CR" : "";
+  return { lines, chars: text.length - pairs, eol };
 }
 
 export default class EditorNv1 extends View {
   init(_props, cx) {
+    this.menu = Boolean(props()?.menu);
+    if (this.menu) return;
     this.docs = [];
     this.activeId = null;
     this.serial = 0;
     this.closingId = null;
     this.turn = 0;
     this.wasFocused = false;
+    this.storeTask = null;
     this.propsTab = typeof props()?.tab === "string" ? props().tab : null;
     this.seenOpen = 0;
     this.find = {
       open: false,
+      dirty: false,
+      queryDirty: false,
+      queryTask: null,
       replacing: false,
       cs: false,
       regex: false,
@@ -82,10 +101,18 @@ export default class EditorNv1 extends View {
     };
     const f = this.find;
     f.query.on("change", (_e, cx) => {
-      this.search(true);
+      f.queryDirty = true;
+      this.cancelTask(f.queryTask);
+      f.queryTask = cx.timer.after(100, cx => {
+        f.queryTask = null;
+        if (!f.open) return;
+        this.flushFind();
+        cx.notify();
+      });
       cx.notify();
     });
     f.query.on("submit", (e, cx) => {
+      this.flushFind();
       if (e.secondary) this.goToFind(cx);
       else this.stepFind(e.shift ? -1 : 1);
       cx.notify();
@@ -124,7 +151,23 @@ export default class EditorNv1 extends View {
     });
   }
 
+  cancelTask(task) {
+    try { task?.cancel?.(); } catch {}
+  }
+
   async close(cx) {
+    if (this.menu) return;
+    this.cancelTask(this.storeTask);
+    this.storeTask = null;
+    this.cancelTask(this.find.queryTask); this.find.queryTask = null;
+    this.find.open = false;
+    this.find.queryDirty = false;
+    this.find.dirty = false;
+    for (const d of this.docs) {
+      this.cancelTask(d.statsTask); d.statsTask = null;
+      this.cancelTask(d.findTask); d.findTask = null;
+      this.cancelTask(d.markTask); d.markTask = null;
+    }
     this.store();
     for (const d of this.docs) {
       try { d.state?.release?.(); } catch {}
@@ -238,10 +281,9 @@ export default class EditorNv1 extends View {
   }
 
   stash(cx) {
-    if (this.stashing) return;
-    this.stashing = true;
-    cx.timer.after(STASH_AFTER, () => {
-      this.stashing = false;
+    this.cancelTask(this.storeTask);
+    this.storeTask = cx.timer.after(STASH_AFTER, () => {
+      this.storeTask = null;
       this.store();
     });
   }
@@ -290,10 +332,11 @@ export default class EditorNv1 extends View {
       head: null,
       oid: null,
       headChecked: false,
-      marking: false,
       stale: false,
+      statsTask: null,
+      findTask: null,
+      markTask: null,
       cost: 0,
-      counting: false,
       stats: { lines: 1, chars: 0, eol: "" },
       goal: null,
     };
@@ -379,8 +422,7 @@ export default class EditorNv1 extends View {
   }
 
   updateStats(d) {
-    const text = d.state?.value?.() ?? d.text;
-    d.stats = textInfo(text);
+    d.stats = textInfo(d.text);
   }
 
   makeState(d) {
@@ -419,18 +461,22 @@ export default class EditorNv1 extends View {
       d.dirty = dirty;
       cx.notify();
     }
-    if (!d.counting) {
-      d.counting = true;
-      cx.timer.after(140, cx => {
-        d.counting = false;
-        if (!this.docs.includes(d)) return;
-        this.updateStats(d);
+    this.cancelTask(d.statsTask);
+    d.statsTask = cx.timer.after(STATS_AFTER, cx => {
+      d.statsTask = null;
+      if (!this.docs.includes(d)) return;
+      this.updateStats(d);
+      cx.notify();
+    });
+    if (this.activeDoc() === d && this.find.open) {
+      this.find.dirty = true;
+      this.cancelTask(d.findTask);
+      d.findTask = cx.timer.after(FIND_AFTER, cx => {
+        d.findTask = null;
+        if (!this.docs.includes(d) || this.activeDoc() !== d || !this.find.open) return;
+        this.flushFind();
         cx.notify();
       });
-    }
-    if (this.activeDoc() === d && this.find.open) {
-      this.search(false);
-      cx.notify();
     }
     if (!d.readonly) this.stash(cx);
     this.remark(d, cx);
@@ -453,17 +499,20 @@ export default class EditorNv1 extends View {
     return true;
   }
 
-  take(d, text, cx) {
+  take(d, body, cx) {
+    this.cancelTask(d.statsTask); d.statsTask = null;
+    this.cancelTask(d.findTask); d.findTask = null;
+    this.cancelTask(d.markTask); d.markTask = null;
     const sel = d.state?.selected_range() ?? { start: 0, end: 0 };
-    d.base = d.text = d.prev = text;
+    d.base = d.text = d.prev = body;
     d.dirty = false;
     d.notice = null;
     d.disk = null;
     d.error = null;
-    d.state.set_value(text);
-    const indent = text.indentInfo(text, d.name);
+    d.state.set_value(body);
+    const indent = text.indentInfo(body, d.name);
     d.state.set_tab_size(indent.size, indent.hard);
-    const at = Math.min(sel.start, text.length);
+    const at = Math.min(sel.start, body.length);
     d.state.set_selected_range({ start: at, end: at });
     if (d.state.set_soft_wrap) d.state.set_soft_wrap(d.wrap);
     this.updateStats(d);
@@ -475,6 +524,9 @@ export default class EditorNv1 extends View {
   removeDoc(d) {
     const i = this.docs.indexOf(d);
     if (i < 0) return;
+    this.cancelTask(d.statsTask); d.statsTask = null;
+    this.cancelTask(d.findTask); d.findTask = null;
+    this.cancelTask(d.markTask); d.markTask = null;
     try { d.state?.release?.(); } catch {}
     d.state = null;
     this.docs.splice(i, 1);
@@ -635,19 +687,21 @@ export default class EditorNv1 extends View {
   }
 
   markDiff(d) {
+    this.cancelTask(d.markTask); d.markTask = null;
     const began = Date.now();
-    d.diff = d.head === null ? NO_MARKS : changes.compareLines(d.head, d.state?.value?.() ?? d.text);
+    d.diff = d.head === null ? NO_MARKS : changes.compareLines(d.head, d.text);
     d.cost = Date.now() - began;
     d.stale = false;
   }
 
   remark(d, cx) {
     d.stale = true;
-    if (d.marking || d.head === null) return;
-    d.marking = true;
-    cx.timer.after(Math.max(MARK_AFTER, d.cost * 10), cx => {
-      d.marking = false;
-      if (!d.stale || !this.docs.includes(d)) return;
+    if (d.head === null) return;
+    this.cancelTask(d.markTask);
+    const wait = Math.max(DIFF_AFTER, Math.min(1500, (d.cost || 0) * 4));
+    d.markTask = cx.timer.after(wait, cx => {
+      d.markTask = null;
+      if (!this.docs.includes(d) || !d.stale) return;
       this.markDiff(d);
       cx.notify();
     });
@@ -725,19 +779,31 @@ export default class EditorNv1 extends View {
   }
 
   closeFind(cx) {
-    this.find.open = false;
-    this.find.replacing = false;
-    this.find.focused = null;
+    const f = this.find;
+    this.cancelTask(f.queryTask); f.queryTask = null;
+    f.open = false;
+    f.replacing = false;
+    f.focused = null;
     this.focusActive();
     cx.notify();
+  }
+
+  flushFind() {
+    const f = this.find;
+    this.cancelTask(f.queryTask); f.queryTask = null;
+    if (f.queryDirty) this.search(true);
+    else if (f.dirty) this.search(false);
   }
 
   search(reveal) {
     const d = this.activeDoc();
     const f = this.find;
+    this.cancelTask(f.queryTask); f.queryTask = null;
     const r = d?.state ? text.findMatches(d.text, f.query.value(), f) : { matches: [] };
     f.matches = r.matches;
     f.error = r.error ?? null;
+    f.dirty = false;
+    f.queryDirty = false;
     const sel = d?.state ? d.state.selected_range() : { start: 0, end: 0 };
     f.at = f.matches.findIndex(m => same(m, sel));
     if (reveal && f.matches.length && d) {
@@ -749,7 +815,9 @@ export default class EditorNv1 extends View {
   }
 
   stepFind(by) {
-    const d = this.activeDoc(), f = this.find, n = f.matches.length;
+    const d = this.activeDoc(), f = this.find;
+    this.flushFind();
+    const n = f.matches.length;
     if (!d?.state || !n) return;
     const sel = d.state.selected_range();
     let at = f.matches.findIndex(m => same(m, sel));
@@ -769,6 +837,7 @@ export default class EditorNv1 extends View {
   goToFind(cx) {
     const d = this.activeDoc(), f = this.find;
     if (!d?.state) return;
+    this.flushFind();
     const m = f.at >= 0 ? f.matches[f.at] : f.matches[0];
     const reveal = () => {
       if (m) d.state.set_selected_range(m);
@@ -786,7 +855,9 @@ export default class EditorNv1 extends View {
 
   replaceOne() {
     const d = this.editable(), f = this.find;
-    if (!d || !f.matches.length) return;
+    if (!d) return;
+    this.flushFind();
+    if (!f.matches.length) return;
     const sel = d.state.selected_range();
     const m = f.matches.find(m => same(m, sel));
     if (!m) {
@@ -846,7 +917,14 @@ export default class EditorNv1 extends View {
     else if (name === "line-up") r = text.moveLines(body, sel, -1);
     else if (name === "line-down") r = text.moveLines(body, sel, 1);
     else if (name === "duplicate") r = text.duplicateLines(body, sel);
-    else if (name === "next-same") r = text.nextOccurrence(body, sel);
+    else if (name === "next-same") {
+      const word = sel.end === sel.start ? text.wordAt(body, sel.start) : null;
+      if (word) {
+        d.state.set_selected_range(word);
+        return;
+      }
+      r = text.nextOccurrence(body, sel);
+    }
     if (r) this.applyEdit(d, r);
   }
 
@@ -943,6 +1021,10 @@ export default class EditorNv1 extends View {
       .when(active, x => x.bg(t.background).border_1().border_color(t.border))
       .when(!active, x => x.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => this.selectDoc(d, cx))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.openTabMenu(d);
+      })
       .child(badge(d.name, t))
       .child(div()
         .max_w(180)
@@ -974,6 +1056,62 @@ export default class EditorNv1 extends View {
         })
         .child("×"));
     }
+    return el;
+  }
+
+  tabMenuInfo(d) {
+    const space = spaces().find(s => s.active);
+    const on = d.on ?? null;
+    let rel = null;
+    if (space && space.folder && (space.machine ?? null) === on) {
+      const folder = space.folder.replace(/\/+$/, "") || "/";
+      const inside = folder === "/" ? d.path.startsWith("/") : d.path.startsWith(`${folder}/`);
+      if (inside) rel = d.path.slice(folder === "/" ? 1 : folder.length + 1) || null;
+    }
+    return { path: d.path, rel };
+  }
+
+  openTabMenu(d) {
+    const info = this.tabMenuInfo(d);
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 220,
+      height: (info.rel != null ? 2 : 1) * 31 + 28,
+      props: { menu: true, ...info },
+    });
+  }
+
+  tabMenu() {
+    const t = theme(), p = props();
+    const item = (id, label, value) => h_flex()
+      .id(id)
+      .h(28)
+      .px(10)
+      .rounded(5)
+      .items_center()
+      .text_size(12)
+      .text_color(t.foreground)
+      .cursor_pointer()
+      .hover(s => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        cx.write_to_clipboard(value);
+        closeOverlay(p.overlay);
+        notify({ title: "Copied", body: value, level: "success" });
+      })
+      .child(label);
+    let el = v_flex()
+      .size_full()
+      .py(3)
+      .px(3)
+      .bg(t.popover)
+      .rounded(8)
+      .border(1)
+      .border_color(t.border)
+      .text_size(12);
+    if (typeof p.path === "string") el = el.child(item("ed-menu-copy-path", "Copy Path", p.path));
+    if (typeof p.rel === "string") el = el.child(item("ed-menu-copy-rel", "Copy Relative Path", p.rel));
     return el;
   }
 
@@ -1307,6 +1445,7 @@ export default class EditorNv1 extends View {
   }
 
   render(cx) {
+    if (this.menu) return this.tabMenu();
     watchInputKeys(MOD, cx);
     this.arrived(cx);
     this.requests(cx);

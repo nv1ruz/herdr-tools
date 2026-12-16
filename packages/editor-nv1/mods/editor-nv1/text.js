@@ -287,6 +287,18 @@ export function continueList(prevText, text, cursor) {
   };
 }
 
+const isWordChar = (ch) => Boolean(ch) && /[A-Za-z0-9_\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0370-\u03ff\u0400-\u04ff]/.test(ch);
+
+export function wordAt(text, offset) {
+  let at = Math.max(0, Math.min(offset, text.length));
+  if (!isWordChar(text[at]) && at > 0 && isWordChar(text[at - 1])) at -= 1;
+  if (!isWordChar(text[at])) return null;
+  let start = at, end = at + 1;
+  while (start > 0 && isWordChar(text[start - 1])) start--;
+  while (end < text.length && isWordChar(text[end])) end++;
+  return { start, end };
+}
+
 export function nextOccurrence(text, sel) {
   const start = Math.min(sel.start, sel.end);
   const end = Math.max(sel.start, sel.end);
