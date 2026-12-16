@@ -17,7 +17,7 @@ packages/
             └── ...     small local modules when needed
 ```
 
-Mod packages have no `layouts/` folder: they are pieces added to an existing layout, not whole windows. When I add layouts later, they can live beside these as `packages/<layout>/` with `layouts/<name>.json`, `RECIPE.md` and `preview.png`. The `packages/` wrapper keeps mods and layouts separate while still letting the gallery index each package folder (as it does for `herdr-powertools/packages/...`).
+Mod packages have no `layouts/` folder: they are pieces added to an existing layout, not whole windows. When I add layouts later, they can live beside these as `packages/<layout>/` with `layouts/<name>.json`, `RECIPE.md` and `preview.png`. The `packages/` wrapper keeps mods and layouts separate while still letting the gallery index each package folder (as it does for other gallery repositories' `packages/...`).
 
 ## Tools
 
@@ -26,9 +26,11 @@ Mod packages have no `layouts/` folder: they are pieces added to an existing lay
 | [`packages/search-nv1/`](packages/search-nv1/) | Native file/content search overlay from the focused terminal's folder, with a syntax-coloured preview. |
 | [`packages/editor-nv1/`](packages/editor-nv1/) | Editable text editor pane: tabs, drafts, save, find/replace, same-word jump, Markdown preview, git change strip, and Copy Path on tab right-click. |
 | [`packages/editor-links-nv1/`](packages/editor-links-nv1/) | Ctrl/Cmd-click a file path in a terminal to open it in `editor-nv1` at that line. |
+| [`packages/review-nv1/`](packages/review-nv1/) | Git review dialog/tab: VS Code-style commit graph (lanes, author, branch/tag pills; select a commit or the uncommitted changes to list its files), the diff of the selected file on the right (`alt-shift-r`). |
 
 - `editor-links-nv1` requires `editor-nv1` (install both).
 - `search-nv1` works alone and falls back to nvim; with `editor-nv1` installed, `Enter` opens a result in a right split and `Ctrl+Enter` in a new tab with the editor. An `Open` selector (`Pane`/`Tab`/`Nvim`) in the overlay header cycles the `Enter` action (shared `search.open`).
+- `review-nv1` works alone and uses `editor-nv1` for `o` (open the selected file). It opens as a centered modal dialog; `t` moves it to a tab.
 
 ## Install
 
@@ -39,6 +41,7 @@ Mod packages have no `layouts/` folder: they are pieces added to an existing lay
    cp -r packages/search-nv1/mods/search-nv1 ~/.config/herdr-app/mods/
    cp -r packages/editor-nv1/mods/editor-nv1 ~/.config/herdr-app/mods/
    cp -r packages/editor-links-nv1/mods/editor-links-nv1 ~/.config/herdr-app/mods/
+   cp -r packages/review-nv1/mods/review-nv1 ~/.config/herdr-app/mods/
    ```
 
 2. If the package has a `keys.json`, merge its sections into `~/.config/herdr-app/keys.json`; don't replace the file. Keys live under `global`, `mod:editor-nv1`, and `mod:editor-nv1 > Input`; check `herdr-app status` / `keys.error` after saving.

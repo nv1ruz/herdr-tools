@@ -1,0 +1,22 @@
+{
+  "place": "none",
+  "title": "Review",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "modal": true, "width": 0.92, "height": 0.86 },
+  "palette": [
+    {
+      "title": "Review: Open Review",
+      "command": "mod.open",
+      "args": { "name": "review-nv1" },
+      "group": "Review",
+      "words": "git graph commits branches diff review"
+    },
+    {
+      "title": "Review: Open Review in Tab",
+      "command": "tab.new",
+      "args": { "mod": "review-nv1", "props": { "slot": "main" } },
+      "group": "Review",
+      "words": "git graph commits branches diff review tab"
+    }
+  ]
+}
